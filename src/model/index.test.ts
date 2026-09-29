@@ -17,6 +17,8 @@ import type {DeletedFolder} from "./deleted-items.js";
 import * as M from "./index.js";
 import type {TabGroupExtent, TabGroupID, TabID, WindowID} from "./tabs.js";
 import {copying} from "./index.js";
+import {RestoreTracking, RestoreTabDisappeared} from "./tabs.js";
+import {errorLog} from "../util/oops.js";
 
 describe("model", () => {
   let env: ModelTestEnv = undefined!;
@@ -2155,12 +2157,391 @@ describe("model", () => {
     });
   });
 
-  describe("restores tabs", () => {
+  describe("restores tabs", function () {
+    this.timeout(7000);
     beforeEach(() => {
       expect(env.model.tabs.initialWindow.value).to.equal(
         env.model.tabs.window(env.windows.real.id),
       );
       expect(env.model.tabs.activeTab()!.url).to.equal(B);
+    });
+
+    describe("container replacements", function () {
+      this.timeout(6000);
+      const url = "https://container-routing.example/test";
+      const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+
+      beforeEach(async () => {
+        events.ignore(undefined);
+        await env.model.options.local.set({load_tabs_on_restore: "lazily"});
+        await flush();
+      });
+
+      for (const [phase, grouped] of [
+        ["creation", false],
+        ["activation", false],
+        ["after activation", false],
+        ["creation", true],
+        ["activation", true],
+        ["after activation", true],
+      ] as const) {
+        it(`activates a replacement after disappearance during ${phase}${grouped ? " in a group" : ""}`, async () => {
+          const create = browser.tabs.create;
+          const hide = browser.tabs.hide;
+          browser.tabs.hide = undefined as any;
+          const update = browser.tabs.update;
+          let originalId: number | undefined;
+          let replacementId: number | undefined;
+          const replace = async (id: number) => {
+            // Traffic Control creates the successor before removing the source.
+            const replacement = await create.call(browser.tabs, {
+              url,
+              active: false,
+              windowId: env.windows.real.id,
+            });
+            replacementId = replacement.id;
+            await browser.tabs.remove(id);
+            await flush();
+          };
+          browser.tabs.create = async options => {
+            const tab = await create.call(browser.tabs, options);
+            if (options.url === url && originalId === undefined) {
+              originalId = tab.id;
+              if (phase === "creation") await replace(tab.id!);
+            }
+            return tab;
+          };
+          browser.tabs.update = (async (
+            id: number,
+            options: {active?: boolean},
+          ) => {
+            if (
+              phase === "activation" &&
+              id === originalId &&
+              options.active &&
+              replacementId === undefined
+            ) {
+              await replace(id);
+            }
+            const result = await update.bind(browser.tabs)(id, options);
+            if (
+              phase === "after activation" &&
+              id === originalId &&
+              options.active &&
+              replacementId === undefined
+            ) {
+              // The API succeeds first; routing uses a previously captured
+              // background state after the original restore would have returned.
+              setTimeout(() => {
+                void replace(id);
+              }, 40);
+            }
+            return result;
+          }) as typeof browser.tabs.update;
+          try {
+            const restored = await env.model.attempt(() =>
+              env.model.restoreTabs(
+                [{url}],
+                grouped ? {groupTitle: "Routed"} : {},
+              ),
+            );
+            expect(
+              restored.flatMap(t =>
+                t.type === "tab" ? [t.id] : t.children.map(tab => tab.id),
+              ),
+            ).to.deep.equal([replacementId]);
+            expect((await browser.tabs.get(replacementId!)).active).to.equal(
+              true,
+            );
+          } finally {
+            browser.tabs.create = create;
+            browser.tabs.hide = hide;
+            browser.tabs.update = update;
+            await flush();
+          }
+        });
+      }
+
+      it("stops following foreground intent when the user selects another tab", async () => {
+        const create = browser.tabs.create;
+        const update = browser.tabs.update;
+        const other = await browser.tabs.create({
+          url: "https://user-selected.example/",
+          active: false,
+        });
+        await flush();
+        let originalId: number | undefined;
+        browser.tabs.create = async options => {
+          const tab = await create.call(browser.tabs, options);
+          if (options.url === url) originalId = tab.id;
+          return tab;
+        };
+        browser.tabs.update = (async (
+          id: number,
+          options: {active?: boolean},
+        ) => {
+          const result = await update.bind(browser.tabs)(id, options);
+          if (id === originalId && options.active) {
+            setTimeout(() => {
+              void update.bind(browser.tabs)(other.id!, {active: true});
+            }, 40);
+          }
+          return result;
+        }) as typeof browser.tabs.update;
+        try {
+          await env.model.restoreTabs([{url}], {});
+          const replacement = await create.call(browser.tabs, {
+            url,
+            active: false,
+          });
+          await browser.tabs.remove(originalId!);
+          await flush();
+          expect((await browser.tabs.get(other.id!)).active).to.equal(true);
+          expect((await browser.tabs.get(replacement.id!)).active).to.equal(
+            false,
+          );
+        } finally {
+          browser.tabs.create = create;
+          browser.tabs.update = update;
+          await flush();
+        }
+      });
+
+      it("keeps routed background restores in the background", async () => {
+        const create = browser.tabs.create;
+        let replacementId: number | undefined;
+        browser.tabs.create = async options => {
+          const tab = await create.call(browser.tabs, options);
+          if (options.url === url) {
+            await browser.tabs.remove(tab.id!);
+            replacementId = (
+              await create.call(browser.tabs, {...options, active: false})
+            ).id;
+            await flush();
+          }
+          return tab;
+        };
+        try {
+          const restored = await env.model.restoreTabs([{url}], {
+            background: true,
+          });
+          expect(restored.map(t => t.type === "tab" && t.id)).to.deep.equal([
+            replacementId,
+          ]);
+          expect((await browser.tabs.get(replacementId!)).active).to.equal(
+            false,
+          );
+        } finally {
+          browser.tabs.create = create;
+          await flush();
+        }
+      });
+
+      it("does not reset or delete a bookmark when the created tab has no successor", async () => {
+        const create = browser.tabs.create;
+        const hide = browser.tabs.hide;
+        const errors = errorLog.length;
+        let callback = false;
+        const activeId = env.model.tabs.activeTab()!.id;
+        // Exercise Chromium's loading queue, including its error logging path.
+        browser.tabs.hide = undefined as any;
+        browser.tabs.create = async options => {
+          const tab = await create.call(browser.tabs, options);
+          if (options.url === url) {
+            await browser.tabs.remove(tab.id!);
+            await flush();
+          }
+          return tab;
+        };
+        try {
+          const restored = await env.model.attempt(() =>
+            env.model.restoreTabs([{url}], {
+              beforeClosing: async () => {
+                callback = true;
+              },
+            }),
+          );
+          expect(restored).to.deep.equal([]);
+          expect(callback).to.equal(false);
+          expect(errorLog.length).to.equal(errors);
+          expect((await browser.tabs.get(activeId)).active).to.equal(true);
+        } finally {
+          browser.tabs.create = create;
+          browser.tabs.hide = hide;
+          await flush();
+        }
+      });
+
+      it("ignores existing same-URL tabs and waits for a newly created tab's URL", async () => {
+        const existing = await browser.tabs.create({url, active: false});
+        await flush();
+        const tracking = await RestoreTracking.start();
+        try {
+          const token = tracking.reserve(url, env.windows.real.id);
+          const original = await browser.tabs.create({url, active: false});
+          tracking.register(original, token);
+          await browser.tabs.remove(original.id!);
+          const replacement = await browser.tabs.create({
+            url: "about:blank",
+            active: false,
+          });
+          await flush();
+          const resolving = tracking.resolve(original.id!);
+          await browser.tabs.update(replacement.id!, {url});
+          await flush();
+          expect(await resolving).to.equal(replacement.id);
+          expect((await browser.tabs.get(existing.id!)).active).to.equal(false);
+        } finally {
+          tracking.close();
+        }
+      });
+
+      it("recognizes a new tab by pendingUrl even after it redirects", async () => {
+        const tracking = await RestoreTracking.start();
+        try {
+          const token = tracking.reserve(url, env.windows.real.id);
+          const original = await browser.tabs.create({url, active: false});
+          tracking.register(original, token);
+          const replacement = await browser.tabs.create({
+            url: "about:blank",
+            active: false,
+          });
+          await flush();
+          events.send(
+            browser.tabs.onUpdated,
+            replacement.id!,
+            {status: "loading"},
+            {...replacement, pendingUrl: url},
+          );
+          await flush();
+          await browser.tabs.update(replacement.id!, {
+            url: "https://login.example/redirected",
+          });
+          await browser.tabs.remove(original.id!);
+          await flush();
+          expect(await tracking.resolve(original.id!)).to.equal(replacement.id);
+        } finally {
+          tracking.close();
+        }
+      });
+
+      it("canonicalizes equivalent URLs without weakening tab identity", async () => {
+        const tracking = await RestoreTracking.start();
+        try {
+          const token = tracking.reserve(
+            "https://container-routing.example:443/test",
+            env.windows.real.id,
+          );
+          const original = await browser.tabs.create({url, active: false});
+          tracking.register(original, token);
+          const replacement = await browser.tabs.create({url, active: false});
+          await browser.tabs.remove(original.id!);
+          await flush();
+          expect(await tracking.resolve(original.id!)).to.equal(replacement.id);
+        } finally {
+          tracking.close();
+        }
+      });
+
+      it("rejects ambiguous new same-URL tabs", async () => {
+        const tracking = await RestoreTracking.start();
+        try {
+          const token = tracking.reserve(url, env.windows.real.id);
+          const original = await browser.tabs.create({url, active: false});
+          tracking.register(original, token);
+          await browser.tabs.create({url, active: false});
+          await browser.tabs.create({url, active: false});
+          await browser.tabs.remove(original.id!);
+          await flush();
+          let error: unknown;
+          try {
+            await tracking.resolve(original.id!);
+          } catch (e) {
+            error = e;
+          }
+          expect(error).to.be.instanceOf(RestoreTabDisappeared);
+        } finally {
+          tracking.close();
+        }
+      });
+
+      it("does not claim a candidate shared by concurrent restores", async () => {
+        const first = await RestoreTracking.start();
+        const second = await RestoreTracking.start();
+        try {
+          const token = first.reserve(url, env.windows.real.id);
+          const original = await browser.tabs.create({url, active: false});
+          first.register(original, token);
+          second.reserve(url, env.windows.real.id);
+          await browser.tabs.create({url, active: false});
+          await browser.tabs.remove(original.id!);
+          await flush();
+          // Ambiguity must not disappear just because the other operation finishes.
+          second.close();
+          let error: unknown;
+          try {
+            await first.resolve(original.id!);
+          } catch (e) {
+            error = e;
+          }
+          expect(error).to.be.instanceOf(RestoreTabDisappeared);
+        } finally {
+          first.close();
+          second.close();
+        }
+      });
+
+      it("does not adopt existing tabs, another window, or a similar URL", async () => {
+        const existing = await browser.tabs.create({url, active: false});
+        await flush();
+        const tracking = await RestoreTracking.start();
+        try {
+          const token = tracking.reserve(url, env.windows.real.id);
+          const original = await browser.tabs.create({url, active: false});
+          tracking.register(original, token);
+          await browser.tabs.update(existing.id!, {url});
+          await browser.tabs.create({url: url + "?different=1", active: false});
+          const otherWindow = Array.from(env.model.tabs.allWindows()).find(
+            w => w.id !== env.windows.real.id,
+          )!;
+          await browser.tabs.create({
+            url,
+            active: false,
+            windowId: otherWindow.id,
+          });
+          await browser.tabs.remove(original.id!);
+          await flush();
+          let error: unknown;
+          try {
+            await tracking.resolve(original.id!);
+          } catch (e) {
+            error = e;
+          }
+          expect(error).to.be.instanceOf(RestoreTabDisappeared);
+        } finally {
+          tracking.close();
+        }
+      });
+
+      it("preserves unrelated activation errors", async () => {
+        const update = browser.tabs.update;
+        const failure = new Error("Permission denied");
+        browser.tabs.update = (async () => {
+          throw failure;
+        }) as typeof update;
+        try {
+          let error: unknown;
+          try {
+            await env.model.restoreTabs([{url}], {});
+          } catch (e) {
+            error = e;
+          }
+          expect(error).to.equal(failure);
+        } finally {
+          browser.tabs.update = update;
+          await flush();
+        }
+      });
     });
 
     it("restores a single hidden tab", async () => {

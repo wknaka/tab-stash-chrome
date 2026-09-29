@@ -689,12 +689,27 @@ export class Model {
        * new tab (if any).  This hook exists in case Tab Stash is itself the
        * active new tab--in which case, this function never returns.
        *
-       * Note that this function always runs exactly once (even if there is no
-       * tab to close.) */
+       * Runs once after a successful restore, even if there is no tab to close. */
       beforeClosing?: (
         restoredItems: (Tabs.TabGroupExtent | Tabs.Tab)[],
       ) => Promise<void>;
     },
+  ): Promise<(Tabs.TabGroupExtent | Tabs.Tab)[]> {
+    const tracking = await Tabs.RestoreTracking.start();
+    try {
+      return await this.restoreTrackedTabs(items, options, tracking);
+    } catch (error) {
+      if (error instanceof Tabs.RestoreTabDisappeared) return [];
+      throw error;
+    } finally {
+      tracking.close();
+    }
+  }
+
+  private async restoreTrackedTabs(
+    items: StashItem[],
+    options: Parameters<Model["restoreTabs"]>[1],
+    tracking: Tabs.RestoreTracking,
   ): Promise<(Tabs.TabGroupExtent | Tabs.Tab)[]> {
     const toWindow = this.tabs.targetWindow.value;
     if (toWindow === undefined) {
@@ -709,8 +724,7 @@ export class Model {
         t => !t.hidden && t.flattenedPosition?.parent === toWindow,
       );
       if (t) {
-        await browser.tabs.update(t.id, {active: true});
-        return [t];
+        return [await tracking.activate(t, this.tabs)];
       }
     }
 
@@ -727,16 +741,28 @@ export class Model {
         ? await this.putItemsInNewTabGroup({
             title: options.groupTitle,
             items: copying(items),
+            restoreTracking: tracking,
             toWindow,
             toIndex: toWindow.children.length,
           })
         : await this.putItemsInWindow({
             items: copying(items),
+            restoreTracking: tracking,
             toParent: toWindow,
             toIndex: toWindow.children.length,
           });
 
-    if (options.beforeClosing) await options.beforeClosing(restored_items);
+    for (let i = 0; i < restored_items.length; ++i) {
+      const item = restored_items[i];
+      if (item.type === "tab")
+        restored_items[i] = await tracking.modelTab(item.id, this.tabs);
+      else
+        restored_items[i] = await tracking.reconcileGroup(
+          item,
+          toWindow,
+          this.tabs,
+        );
+    }
 
     if (!options.background) {
       // Switch to the last tab that we restored (if desired).  We choose
@@ -748,8 +774,16 @@ export class Model {
           last_item.type === "tab"
             ? last_item
             : last_item.children[last_item.children.length - 1];
-        await browser.tabs.update(last_tab.id, {active: true});
+        if (!last_tab) throw new Tabs.RestoreTabDisappeared();
+        const activated = await tracking.activate(last_tab, this.tabs);
+        if (last_item.type === "tab")
+          restored_items[restored_items.length - 1] = activated;
+        else
+          restored_items[restored_items.length - 1] =
+            await tracking.reconcileGroup(last_item, toWindow, this.tabs);
       }
+
+      if (options.beforeClosing) await options.beforeClosing(restored_items);
 
       // Finally, if we opened at least one tab, AND we were looking at
       // the new-tab page, close the new-tab page in the background.
@@ -763,6 +797,8 @@ export class Model {
       }
     }
 
+    if (options.background && options.beforeClosing)
+      await options.beforeClosing(restored_items);
     return restored_items;
   }
 
@@ -964,6 +1000,7 @@ export class Model {
     toWindow: Tabs.Window;
     toIndex: number;
     task?: TaskMonitor;
+    restoreTracking?: Tabs.RestoreTracking;
     title?: string;
   }): Promise<Tabs.TabGroupExtent[]> {
     const spawn = TaskMonitor.spawner(options.task);
@@ -977,6 +1014,7 @@ export class Model {
         toParent: options.toWindow,
         toIndex: options.toIndex,
         task: tm,
+        restoreTracking: options.restoreTracking,
       }),
     )) as Tabs.Tab[];
     const moved_groups = (await spawn(tm =>
@@ -985,10 +1023,20 @@ export class Model {
         toParent: options.toWindow,
         toIndex: options.toIndex + moved_tabs.length,
         task: tm,
+        restoreTracking: options.restoreTracking,
       }),
     )) as Tabs.TabGroupExtent[];
 
-    if (moved_tabs.length > 0) {
+    if (moved_tabs.length > 0 && options.restoreTracking) {
+      moved_groups.unshift(
+        await options.restoreTracking.group(
+          moved_tabs,
+          options.toWindow,
+          options.title ?? (this.searchText.value || "Untitled"),
+          this.tabs,
+        ),
+      );
+    } else if (moved_tabs.length > 0) {
       const gid = await browser.tabs.group({
         tabIds: moved_tabs.map(t => t.id),
         createProperties: {windowId: options.toWindow.id},
@@ -1046,6 +1094,7 @@ export class Model {
     toParent: Tabs.Window | Tabs.TabGroupExtent;
     toIndex: number;
     task?: TaskMonitor;
+    restoreTracking?: Tabs.RestoreTracking;
   }): Promise<(Tabs.TabGroupExtent | Tabs.Tab)[]> {
     const items = options.items;
 
@@ -1100,6 +1149,7 @@ export class Model {
           atParent: to_parent,
           atIndex: to_index,
           active: false,
+          restoreTracking: options.restoreTracking,
           discarded: this.options.local.state.load_tabs_on_restore === "lazily",
           title: item.title,
           url: urlToOpen(item.url),
@@ -1150,6 +1200,7 @@ export class Model {
           atParent: to_parent,
           atIndex: to_index,
           tabs: leaves,
+          restoreTracking: options.restoreTracking,
         });
         moved_items.push(g);
         if (isModelItem(tree)) {

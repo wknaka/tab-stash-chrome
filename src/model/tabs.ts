@@ -9,6 +9,7 @@ import {
   expect,
   shortPoll,
   tryAgain,
+  TimedOutError,
   urlToOpen,
   type OpenableURL,
 } from "../util/index.js";
@@ -16,6 +17,315 @@ import {logErrorsFrom} from "../util/oops.js";
 import {EventWiring} from "../util/wiring.js";
 
 import {Tree, type TreePosition} from "./tree.js";
+
+/** Expected cancellation when a restored tab disappears without a unique successor. */
+export class RestoreTabDisappeared extends Error {}
+
+/** Tracks only tabs born during one restore. URL matches alone are not identity. */
+export class RestoreTracking {
+  private static readonly operations = new Set<RestoreTracking>();
+  private readonly created = new Map<number, Tabs.Tab>();
+  private readonly urls = new Map<number, Set<string>>();
+  private readonly owned = new Set<number>();
+  private readonly ambiguous = new Set<number>();
+  private readonly groupMembers = new WeakMap<TabGroupExtent, Tab[]>();
+  private readonly replacements = new Map<number, number>();
+  private readonly requests = new Map<
+    number,
+    {url: string; windowId: number; excluded: Set<number>}
+  >();
+  private nextRequest = -1;
+  private readonly existing = new Set<number>();
+  private deadline: number | undefined;
+
+  private readonly onCreated = (tab: Tabs.Tab) => {
+    if (tab.id !== undefined && !this.existing.has(tab.id)) {
+      this.observe(tab);
+    }
+  };
+  private readonly onUpdated = (id: number, _info: unknown, tab: Tabs.Tab) => {
+    if (this.created.has(id)) {
+      this.observe(tab);
+    }
+  };
+  private readonly onRemoved = (id: number) => {
+    this.created.delete(id);
+    this.urls.delete(id);
+  };
+  private readonly onReplaced = (added: number, removed: number) => {
+    this.replacements.set(removed, added);
+  };
+
+  private static urlKey(url: string): string {
+    const openable = urlToOpen(url);
+    try {
+      return new URL(openable).href;
+    } catch {
+      return openable;
+    }
+  }
+
+  private observe(tab: Tabs.Tab) {
+    this.created.set(tab.id!, tab);
+    const urls = this.urls.get(tab.id!) ?? new Set<string>();
+    // Chromium can expose the requested URL only as pendingUrl, then commit a
+    // redirect. Retain that evidence rather than matching only the final URL.
+    for (const url of [tab.url, tab.pendingUrl]) {
+      if (url) urls.add(RestoreTracking.urlKey(url));
+    }
+    this.urls.set(tab.id!, urls);
+    this.noteAmbiguity(tab);
+  }
+
+  private noteAmbiguity(tab: Tabs.Tab) {
+    const matching = new Set(
+      [...RestoreTracking.operations].flatMap(operation =>
+        [...operation.requests.values()].filter(
+          request =>
+            request.windowId === tab.windowId &&
+            this.urls.get(tab.id!)?.has(request.url) &&
+            !request.excluded.has(tab.id!),
+        ),
+      ),
+    );
+    if (matching.size > 1) this.ambiguous.add(tab.id!);
+  }
+
+  static async start(): Promise<RestoreTracking> {
+    const tracking = new RestoreTracking();
+    browser.tabs.onCreated.addListener(tracking.onCreated);
+    browser.tabs.onUpdated.addListener(tracking.onUpdated);
+    browser.tabs.onRemoved.addListener(tracking.onRemoved);
+    browser.tabs.onReplaced?.addListener(tracking.onReplaced);
+    RestoreTracking.operations.add(tracking);
+    try {
+      for (const tab of await browser.tabs.query({})) {
+        tracking.existing.add(tab.id!);
+        tracking.created.delete(tab.id!);
+      }
+      return tracking;
+    } catch (error) {
+      tracking.close();
+      throw error;
+    }
+  }
+
+  close() {
+    browser.tabs.onCreated.removeListener(this.onCreated);
+    browser.tabs.onUpdated.removeListener(this.onUpdated);
+    browser.tabs.onRemoved.removeListener(this.onRemoved);
+    browser.tabs.onReplaced?.removeListener(this.onReplaced);
+    RestoreTracking.operations.delete(this);
+  }
+
+  reserve(url: string, windowId: number): number {
+    const token = this.nextRequest--;
+    this.requests.set(token, {
+      url: RestoreTracking.urlKey(url),
+      windowId,
+      excluded: new Set(this.created.keys()),
+    });
+    return token;
+  }
+
+  register(tab: Tabs.Tab, token: number) {
+    this.owned.add(tab.id!);
+    this.requests.set(tab.id!, this.requests.get(token)!);
+    this.requests.delete(token);
+    for (const operation of RestoreTracking.operations)
+      operation.created.delete(tab.id!);
+  }
+
+  async modelTab(id: number, model: Model): Promise<Tab> {
+    for (;;) {
+      id = await this.resolve(id);
+      try {
+        return await shortPoll(() => model.tab(id as TabID) || tryAgain());
+      } catch (error) {
+        if (!(error instanceof TimedOutError) || (await this.live(id)))
+          throw error;
+      }
+    }
+  }
+
+  /** Retry only missing-tab errors; all other failures keep their normal handling. */
+  async run<R>(
+    tabs: Tab[],
+    model: Model,
+    fn: (tabs: Tab[]) => Promise<R>,
+  ): Promise<R> {
+    for (;;) {
+      for (let i = 0; i < tabs.length; ++i)
+        tabs[i] = await this.modelTab(tabs[i].id, model);
+      try {
+        return await fn(tabs);
+      } catch (error) {
+        if (
+          !(error instanceof TimedOutError) &&
+          !/No tab with id|Invalid tab ID|No such tab:|No group with id|No such group:/i.test(
+            String(error),
+          )
+        )
+          throw error;
+        if (
+          (await Promise.all(tabs.map(tab => this.live(tab.id)))).every(Boolean)
+        )
+          throw error;
+      }
+    }
+  }
+
+  async group(
+    tabs: Tab[],
+    window: Window,
+    title: string | undefined,
+    model: Model,
+  ): Promise<TabGroupExtent> {
+    const extent = await this.run(tabs, model, async members => {
+      const gid = await browser.tabs.group({
+        tabIds: members.map(tab => tab.id),
+        createProperties: {windowId: window.id},
+      });
+      if (title) await browser.tabGroups.update(gid, {title});
+      return await shortPoll(() => {
+        const group = window.children.find(
+          item => item.type === "tab-group" && item.group.id === gid,
+        );
+        if (
+          !group ||
+          group.type !== "tab-group" ||
+          group.children.length !== members.length ||
+          !members.every(tab => tab.position?.parent === group)
+        )
+          return tryAgain();
+        return group;
+      });
+    });
+    this.groupMembers.set(extent, tabs.slice());
+    return extent;
+  }
+
+  async reconcileGroup(
+    extent: TabGroupExtent,
+    window: Window,
+    model: Model,
+  ): Promise<TabGroupExtent> {
+    const members = this.groupMembers.get(extent);
+    if (!members) return extent;
+    for (let i = 0; i < members.length; ++i)
+      members[i] = await this.modelTab(members[i].id, model);
+    if (members.every(tab => tab.position?.parent === extent)) return extent;
+    return await this.group(members, window, extent.group.title, model);
+  }
+
+  private async live(id: number): Promise<Tabs.Tab | undefined> {
+    try {
+      return await browser.tabs.get(id);
+    } catch (error) {
+      // Do not turn permission failures or other API errors into cancellations.
+      if (!/No tab with id|Invalid tab ID|No such tab:/i.test(String(error)))
+        throw error;
+      return undefined;
+    }
+  }
+
+  private async successor(id: number): Promise<number | undefined> {
+    const known = new Set<number>([id]);
+    let successor = this.replacements.get(id);
+    while (successor !== undefined && !known.has(successor)) {
+      if (await this.live(successor)) return successor;
+      known.add(successor);
+      successor = this.replacements.get(successor);
+    }
+    return undefined;
+  }
+
+  async resolve(id: number): Promise<number> {
+    if (await this.live(id)) return id;
+    // Established identity mappings remain valid after the discovery deadline,
+    // e.g. when a restored group reconciles its members after activation.
+    const successor = await this.successor(id);
+    if (successor !== undefined) return successor;
+    const request = this.requests.get(id);
+    if (!request) throw new RestoreTabDisappeared();
+    this.deadline ??= Date.now() + 3000;
+    while (Date.now() < this.deadline) {
+      // Refresh only IDs witnessed in onCreated; never discover candidates by
+      // querying for a URL, which could adopt an unrelated pre-existing tab.
+      for (const candidate of [...this.created.keys()]) {
+        const current = await this.live(candidate);
+        if (current && this.created.has(candidate)) this.observe(current);
+      }
+      const explicit = await this.successor(id);
+      const candidates =
+        explicit !== undefined
+          ? [explicit]
+          : [...this.created.values()]
+              .filter(
+                tab =>
+                  !this.ambiguous.has(tab.id!) &&
+                  !request.excluded.has(tab.id!) &&
+                  tab.windowId === request.windowId &&
+                  this.urls.get(tab.id!)?.has(request.url) &&
+                  ![...RestoreTracking.operations].some(
+                    operation =>
+                      operation.owned.has(tab.id!) ||
+                      (operation !== this &&
+                        [...operation.requests.values()].some(
+                          other =>
+                            other.url === request.url &&
+                            other.windowId === request.windowId,
+                        )),
+                  ),
+              )
+              .map(tab => tab.id!);
+      if (candidates.length > 1) {
+        throw new RestoreTabDisappeared();
+      }
+      if (candidates.length === 1) {
+        const tab = await this.live(candidates[0]);
+        if (tab && tab.windowId === request.windowId) {
+          this.owned.add(tab.id!);
+          for (const operation of RestoreTracking.operations)
+            operation.created.delete(tab.id!);
+          this.requests.set(tab.id!, request);
+          this.replacements.set(id, tab.id!);
+          return tab.id!;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+
+    throw new RestoreTabDisappeared();
+  }
+
+  async activate(tab: Tab, model: Model): Promise<Tab> {
+    const activate = (target: Tab) =>
+      this.run([target], model, async ([live]) => {
+        await browser.tabs.update(live.id, {active: true});
+
+        return live;
+      });
+    let activated = await activate(tab);
+    if (!this.requests.has(activated.id)) return activated;
+
+    // A successful update is not the end of routing: a router may already have
+    // captured active:false and replace this tab after the update resolves.
+    // Keep the listeners alive for the bounded routing window, transferring
+    // foreground intent to successors without re-activating a surviving tab.
+    this.deadline ??= Date.now() + 3000;
+    while (Date.now() < this.deadline) {
+      const live = await this.live(activated.id);
+      if (!live) activated = await activate(activated);
+      else if (!live.active) {
+        return activated;
+      }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+
+    return activated;
+  }
+}
 
 export interface Window {
   readonly type: "window";
@@ -382,6 +692,7 @@ export class Model {
     title?: string;
     tabs: {title?: string; url: OpenableURL}[];
     active?: boolean;
+    restoreTracking?: RestoreTracking;
   }): Promise<TabGroupExtent> {
     if (options.atIndex > options.atParent.children.length) {
       // Needed so the shortPoll() below looks for the right index
@@ -401,11 +712,19 @@ export class Model {
           url: t.url,
           title: t.title,
           active: options.active,
+          restoreTracking: options.restoreTracking,
         }),
       );
       ++next_index;
     }
 
+    if (options.restoreTracking)
+      return await options.restoreTracking.group(
+        tabs,
+        options.atParent,
+        options.title,
+        this,
+      );
     const gid = await browser.tabs.group({
       tabIds: tabs.map(t => t.id),
       createProperties: {windowId: options.atParent.id},
@@ -439,6 +758,7 @@ export class Model {
     pinned?: boolean;
     discarded?: boolean;
     active?: boolean;
+    restoreTracking?: RestoreTracking;
   }): Promise<Tab> {
     const flat_pos = _flatPositionFor(options.atParent, options.atIndex);
     const create_tab: any = {
@@ -457,6 +777,27 @@ export class Model {
       create_tab.cookieStoreId = options.cookieStoreId;
     }
 
+    const create = async (): Promise<Tab> => {
+      trace("creating tab", create_tab);
+      const token = options.restoreTracking?.reserve(
+        options.url,
+        flat_pos.parent.id,
+      );
+      const t = await browser.tabs.create(create_tab);
+      options.restoreTracking?.register(t, token!);
+      if (options.restoreTracking)
+        t.id = await options.restoreTracking.resolve(t.id!);
+      if (options.atParent.type === "tab-group") {
+        await browser.tabs.group({
+          groupId: options.atParent.group.id,
+          tabIds: [t.id!],
+        });
+      }
+      return options.restoreTracking
+        ? await options.restoreTracking.modelTab(t.id!, this)
+        : await shortPoll(() => this.tabs.get(t.id as TabID) || tryAgain());
+    };
+
     if (
       !browser.tabs.hide ||
       !options.url ||
@@ -467,20 +808,16 @@ export class Model {
       // look like there is a big delay in opening tabs.
       delete create_tab.discarded;
       delete create_tab.title;
-      return await this._loading_queue.run(async () => {
-        await this._safe_to_load_another_tab();
-        trace("creating tab", create_tab);
-        const t = await browser.tabs.create(create_tab);
-        if (options.atParent.type === "tab-group") {
-          await browser.tabs.group({
-            groupId: options.atParent.group.id,
-            tabIds: [t.id!],
-          });
-        }
-        return await shortPoll(
-          () => this.tabs.get(t.id as TabID) || tryAgain(),
-        );
-      });
+      const result = await this._loading_queue.run(() =>
+        this._safe_to_load_another_tab()
+          .then(create)
+          .catch(error => {
+            if (error instanceof RestoreTabDisappeared) return error;
+            throw error;
+          }),
+      );
+      if (result instanceof RestoreTabDisappeared) throw result;
+      return result;
     }
 
     // Firefox supports discarded tabs. We can be fancier and
@@ -489,15 +826,7 @@ export class Model {
     create_tab.discarded = true;
 
     // Create the tab and find its equivalent in the model
-    trace("creating tab", create_tab);
-    const t = await browser.tabs.create(create_tab);
-    if (options.atParent.type === "tab-group") {
-      await browser.tabs.group({
-        groupId: options.atParent.group.id,
-        tabIds: [t.id!],
-      });
-    }
-    const m = await shortPoll(() => this.tabs.get(t.id as TabID) || tryAgain());
+    const m = await create();
 
     // If the caller requested that we load the tab, do so as soon as we
     // can--but don't try to load too many at once so we don't overwhelm the
@@ -510,7 +839,16 @@ export class Model {
 
         // Load the tab if it's still discarded.
         trace("loading tab after creation", create_tab);
-        await browser.tabs.update(m.id, {url: m.url});
+        try {
+          await browser.tabs.update(m.id, {url: m.url});
+        } catch (error) {
+          if (
+            options.restoreTracking &&
+            /No tab with id|Invalid tab ID|No such tab:/i.test(String(error))
+          )
+            return;
+          throw error;
+        }
         await shortPoll(
           () => this.tabs.get(m.id) !== m || !m.discarded || tryAgain(),
         );
