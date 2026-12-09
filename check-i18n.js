@@ -6,7 +6,7 @@ import {join} from "path";
 //
 
 const MESSAGES_PATH = "assets/_locales";
-const MANIFEST_PATH = "assets/manifest.json";
+const MANIFEST_PATHS = ["assets/manifest.json", "assets/manifest.chrome.json"];
 const SRC_PATH = "src";
 const SRC_INCLUDE_RES = [/\.ts$/, /\.vue$/];
 // We exclude i18n.ts itself because it defines $t() and $ts(), and our silly
@@ -164,6 +164,21 @@ function buildKeyIndex(messages) {
   return index;
 }
 
+/** Chrome's messages.json only permits A-Z, a-z, 0-9, "_" and "@" in message
+ * names.  Firefox is more permissive, so enforce Chrome's rules here. */
+function checkWellFormedKeys(_allLocales, _keyIndex, messages) {
+  for (const [locale, localeMessages] of messages) {
+    for (const key of Object.keys(localeMessages)) {
+      if (!/^[A-Za-z0-9_@]+$/.test(key)) {
+        errors.push(
+          `Key "${key}" in ${locale} contains characters Chrome does not allow in message names`,
+        );
+      }
+    }
+  }
+}
+passes.push(checkWellFormedKeys);
+
 /** Pass to check for keys which are missing in some locales. */
 function checkMissingLocales(allLocales, keyIndex) {
   for (const [key, locales] of keyIndex) {
@@ -269,16 +284,18 @@ function checkUsageSites(allLocales, keyIndex) {
 
   const knownUsedKeys = new Set();
 
-  const manifestContent = readFileSync(MANIFEST_PATH, "utf-8");
+  for (const manifestPath of MANIFEST_PATHS) {
+    const manifestContent = readFileSync(manifestPath, "utf-8");
 
-  for (const match of manifestContent.matchAll(MANIFEST_CALL_RE)) {
-    const key = match[1];
-    if (!keyIndex.has(key)) {
-      const position = positionOf(match.index, MANIFEST_PATH, manifestContent);
-      errors.push(`${position}: Key "${key}" is not defined in any locale.`);
+    for (const match of manifestContent.matchAll(MANIFEST_CALL_RE)) {
+      const key = match[1];
+      if (!keyIndex.has(key)) {
+        const position = positionOf(match.index, manifestPath, manifestContent);
+        errors.push(`${position}: Key "${key}" is not defined in any locale.`);
+      }
+
+      knownUsedKeys.add(key);
     }
-
-    knownUsedKeys.add(key);
   }
 
   for (const filePath of walk(SRC_PATH)) {
@@ -355,7 +372,7 @@ const messages = readAllMessages(MESSAGES_PATH);
 const keyIndex = buildKeyIndex(messages);
 
 for (const pass of passes) {
-  pass([...messages.keys()], keyIndex);
+  pass([...messages.keys()], keyIndex, messages);
 }
 
 if (errors.length > 0) {

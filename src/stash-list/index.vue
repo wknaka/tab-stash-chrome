@@ -26,7 +26,7 @@
         @activate="go('whats-new.html')"
         @dismiss="hideWhatsNew"
       >
-        {{ $t("whatsNewNotification", my_version) }}
+        {{ $t("whatsNewNotificationFixes", my_version) }}
       </Notification>
       <Notification
         key="stash-root-warning"
@@ -73,22 +73,36 @@
           <span>{{ $t("fetchMissingIconsMenu") }}</span>
         </button>
         <hr />
-        <a tabindex="0" href="https://josh-berry.github.io/tab-stash/tips.html"
+        <a
+          tabindex="0"
+          href="https://josh-berry.github.io/tab-stash/tips.html"
+          target="_blank"
+          rel="noopener noreferrer"
           ><span>{{ $t("tipsAndTricksMenu") }}</span></a
         >
-        <a tabindex="0" href="https://github.com/josh-berry/tab-stash/wiki"
+        <a
+          tabindex="0"
+          href="https://github.com/josh-berry/tab-stash/wiki"
+          target="_blank"
+          rel="noopener noreferrer"
           ><span>{{ $t("wikiMenu") }}</span></a
         >
         <a
           tabindex="0"
           href="https://josh-berry.github.io/tab-stash/support.html"
+          target="_blank"
+          rel="noopener noreferrer"
           ><span>{{ $t("helpAndSupportMenu") }}</span></a
         >
         <hr />
         <a tabindex="0" :href="pageref('whats-new.html')"
           ><span>{{ $t("whatsNewMenu") }}</span></a
         >
-        <a tabindex="0" href="https://github.com/sponsors/josh-berry"
+        <a
+          tabindex="0"
+          href="https://github.com/sponsors/josh-berry"
+          target="_blank"
+          rel="noopener noreferrer"
           ><span>{{ $t("sponsorMenu") }}</span></a
         >
       </Menu>

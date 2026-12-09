@@ -72,7 +72,7 @@ would.
 
 Tab Stash requests the following permissions, for the following purposes only:
 
-- `tabs`, `windows`, `tabGroups` — to read and organize your open tabs.
+- `tabs`, `tabGroups` — to read and organize your open tabs.
 - `bookmarks` — to save and restore your stashed tabs.
 - `storage`, `unlimitedStorage` — to store settings and the deleted-items
   history.
@@ -83,7 +83,7 @@ Tab Stash requests the following permissions, for the following purposes only:
 ## Contact
 
 The source code is available at
-<https://github.com/perplexedpigmy/tab-stash>. If you have questions or
+<https://github.com/pipolarbear/tab-stash>. If you have questions or
 concerns about this policy, please open an issue on that repository.
 
 _This policy applies to the Chrome version of Tab Stash._

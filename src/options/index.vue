@@ -57,11 +57,11 @@
           {{ $t("and") }}
           <select id="browser_action_show" v-model="sync.browser_action_show">
             <option
-              v-if="model.hasSidePanel()"
-              :disabled="!model.canBrowserActionShow('sidepanel')"
-              value="sidepanel"
+              v-if="model.hasSideUi()"
+              :disabled="!model.canBrowserActionShow('sidebar')"
+              value="sidebar"
             >
-              {{ $t("showInSidebar") }}
+              {{ showInSideText }}
             </option>
             <option :disabled="!model.canBrowserActionShow('tab')" value="tab">
               {{ $t("showInTab") }}
@@ -84,18 +84,18 @@
     </section>
 
     <section>
-      <label>{{ $t("whenStashingFromMenu") }}</label>
+      <label>{{ whenStashingFromMenuText }}</label>
       <ul>
-        <li v-if="model.hasSidePanel()">
-          <label for="open_stash_in_sidepanel">
+        <li v-if="model.hasSideUi()">
+          <label for="open_stash_in_sidebar">
             <input
               type="radio"
               name="open_stash_in"
-              id="open_stash_in_sidepanel"
+              id="open_stash_in_sidebar"
               v-model="sync.open_stash_in"
-              value="sidepanel"
+              value="sidebar"
             />
-            {{ $t("showStashInSidebar") }}
+            {{ showStashInSideText }}
           </label>
         </li>
         <li>
@@ -162,6 +162,36 @@
       </ul>
     </section>
 
+    <section>
+      <label>{{ $t("whenRestoringGroups") }}</label>
+      <ul>
+        <li>
+          <label for="restore_folders_into_tab_groups">
+            <input
+              type="radio"
+              name="restore_folders_into"
+              id="restore_folders_into_tab_groups"
+              v-model="sync.restore_folders_into"
+              value="tab-groups"
+            />
+            {{ $t("restoreGroupsIntoTabGroups") }}
+          </label>
+        </li>
+        <li>
+          <label for="restore_folders_into_target_window">
+            <input
+              type="radio"
+              name="restore_folders_into"
+              id="restore_folders_into_target_window"
+              v-model="sync.restore_folders_into"
+              value="target-window"
+            />
+            {{ $t("restoreGroupsIntoTargetWindow") }}
+          </label>
+        </li>
+      </ul>
+    </section>
+
     <hr />
 
     <h4>{{ $t("appearanceTitle") }}</h4>
@@ -223,7 +253,7 @@
 
     <h4>{{ $t("tabMemoryTitle") }}</h4>
 
-    <section>
+    <section v-if="supportsTabHiding">
       <label>{{ $t("onceTabStashed") }}</label>
       <ul>
         <li>
@@ -366,6 +396,19 @@
       </ul>
     </section>
 
+    <section v-else>
+      <label>{{ $t("onceTabStashed") }}</label>
+      <ul>
+        <li>
+          <label>
+            <input type="radio" checked disabled />
+            {{ $t("closeTabImmediately") }}
+          </label>
+        </li>
+      </ul>
+      <p class="status-text note">{{ $t("tabHidingUnsupported") }}</p>
+    </section>
+
     <section>
       <label>{{ $t("whenOpeningFromStash") }}</label>
       <ul>
@@ -441,11 +484,16 @@ import {
 } from "vue";
 
 import * as Options from "../model/options.js";
+import {platform} from "../platform/index.js";
+import {
+  showInSideUiLabel,
+  showStashInSideUiLabel,
+  whenStashingFromMenuLabel,
+} from "../ui/platform-strings.js";
 import {required, $t} from "../util/index.js";
 import {logErrorsFrom} from "../util/oops.js";
 
 import OopsNotification from "../components/oops-notification.vue";
-import FeatureFlag from "./feature-flag.vue";
 
 function prop<
   M extends Options.SyncModel | Options.LocalModel,
@@ -478,7 +526,7 @@ function options(model: Options.Model): {
 }
 
 export default defineComponent({
-  components: {FeatureFlag, OopsNotification},
+  components: {OopsNotification},
 
   props: {
     model: required(Object as PropType<Options.Model>),
@@ -491,6 +539,22 @@ export default defineComponent({
   computed: {
     showCrashReport(): boolean {
       return this.model.showCrashReport.value;
+    },
+
+    showInSideText(): string {
+      return showInSideUiLabel();
+    },
+
+    showStashInSideText(): string {
+      return showStashInSideUiLabel();
+    },
+
+    whenStashingFromMenuText(): string {
+      return whenStashingFromMenuLabel();
+    },
+
+    supportsTabHiding(): boolean {
+      return platform.capabilities.tabHiding;
     },
   },
 

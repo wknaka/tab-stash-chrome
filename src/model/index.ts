@@ -43,39 +43,38 @@ import {
   tryAgain,
   urlToOpen,
   urlToStash,
+  $t,
 } from "../util/index.js";
 import {logError, logErrorsFrom, UserError} from "../util/oops.js";
 import {makeRandomString} from "../util/random.js";
 
 import * as BookmarkMetadata from "./bookmark-metadata.js";
 import * as Bookmarks from "./bookmarks.js";
+import * as BrowserSettings from "./browser-settings.js";
+import {itemRef, itemRefs, type ModelCommand} from "./commands.js";
+import * as Containers from "./containers.js";
 import * as DeletedItems from "./deleted-items.js";
 import * as Favicons from "./favicons.js";
 import * as Options from "./options.js";
+import type {ModelCommandClient} from "./remote.js";
 import * as Tabs from "./tabs.js";
 import {TreeFilter} from "./tree-filter.js";
 import {TreeSelection} from "./tree-selection.js";
 import {BookmarkTree, friendlyFolderName} from "./bookmarks.js";
 import {Tree, type TreePosition} from "./tree.js";
 
-export {BookmarkMetadata, Bookmarks, DeletedItems, Favicons, Options, Tabs};
+export {
+  BookmarkMetadata,
+  Bookmarks,
+  BrowserSettings,
+  Containers,
+  DeletedItems,
+  Favicons,
+  Options,
+  Tabs,
+};
 
 const trace = trace_fn("model");
-
-/** Determine if the URL provided is a new-tab URL or homepage URL (i.e.
- * something the user would consider as "empty"). */
-export function isNewTabURL(url: string): boolean {
-  // Every &$#*!&ing browser has its own new-tab URL...
-  switch (url) {
-    case "about:blank":
-    case "about:newtab":
-    case "chrome://newtab/":
-    case "edge://newtab/":
-      return true;
-    default:
-      return false;
-  }
-}
 
 /** The path separator used in group titles, whenever we need to flatten nested
  * folders into tab groups. */
@@ -213,14 +212,20 @@ export const ModelTree = new (class extends Tree<
 })();
 
 export type Source = {
+  readonly browser_settings: BrowserSettings.Model;
   readonly options: Options.Model;
 
   readonly tabs: Tabs.Model;
+  readonly containers: Containers.Model;
   readonly bookmarks: Bookmarks.Model;
   readonly deleted_items: DeletedItems.Model;
 
   readonly favicons: Favicons.Model;
   readonly bookmark_metadata: BookmarkMetadata.Model;
+
+  /** When set (i.e. in a UI context), mutations are delegated to the
+   * background service worker; when absent, the model mutates directly. */
+  readonly remote?: ModelCommandClient;
 };
 
 /** The One Model To Rule Them All.
@@ -232,14 +237,20 @@ export type Source = {
  * how to move tabs/bookmarks back and forth between, well, tabs and bookmarks.
  */
 export class Model {
+  readonly browser_settings: BrowserSettings.Model;
   readonly options: Options.Model;
 
   readonly tabs: Tabs.Model;
+  readonly containers: Containers.Model;
   readonly bookmarks: Bookmarks.Model;
   readonly deleted_items: DeletedItems.Model;
 
   readonly favicons: Favicons.Model;
   readonly bookmark_metadata: BookmarkMetadata.Model;
+
+  /** When set (i.e. in a UI context), mutating methods delegate to the
+   * background service worker. */
+  readonly remote: ModelCommandClient | undefined;
 
   readonly searchText = ref("");
   readonly filter = new TreeFilter<
@@ -279,14 +290,17 @@ export class Model {
   );
 
   constructor(src: Source) {
+    this.browser_settings = src.browser_settings;
     this.options = src.options;
 
     this.tabs = src.tabs;
+    this.containers = src.containers;
     this.bookmarks = src.bookmarks;
     this.deleted_items = src.deleted_items;
 
     this.favicons = src.favicons;
     this.bookmark_metadata = src.bookmark_metadata;
+    this.remote = src.remote;
 
     this.selection.rangeSelectPredicate = item => {
       // This is super ugly because it mimics logic that is spread around
@@ -320,7 +334,12 @@ export class Model {
   readonly reload = backingOff(async () => {
     trace("[pre-reload] dump of tab state", this.tabs.dumpState());
     trace("[pre-reload] dump of bookmark state", this.bookmarks.dumpState());
-    await Promise.all([this.tabs.reload(), this.bookmarks.reload()]);
+    await Promise.all([
+      this.tabs.reload(),
+      this.containers.reload(),
+      this.bookmarks.reload(),
+      this.browser_settings.reload(),
+    ]);
     trace("[post-reload] dump of tab state", this.tabs.dumpState());
     trace("[post-reload] dump of bookmark state", this.bookmarks.dumpState());
   });
@@ -421,7 +440,7 @@ export class Model {
 
   /** Returns a list of tabs in a given window which should be stashed. This may
    * be the entire window, or it may be a subset of tabs if the user has
-   * highlighted more than one tab in the browser UI.
+   * highlighted more than one tab in the Firefox UI.
    *
    * Note that pinned tabs may be included according to the users preferences.
    * Hidden tabs are also included, since they are expected to be filtered out
@@ -435,7 +454,7 @@ export class Model {
     );
 
     // Two different paths, depending on whether the user has highlighted
-    // multiple tabs in the browser UI:
+    // multiple tabs in the Firefox UI:
     if (selected.length > 1) {
       // The user has highlighted multiple tabs, meaning they intended to stash
       // precisely those tabs (not tab groups).
@@ -535,6 +554,16 @@ export class Model {
       parent?: Bookmarks.Folder;
     },
   ) {
+    if (this.remote) {
+      await this.remote.command({
+        op: "stash-all",
+        windowId: window.id,
+        toFolder: options.parent?.id,
+        copy: options.copy,
+      });
+      return;
+    }
+
     const items = this.stashableItemsInWindow(window);
     if (items.length === 0) return;
 
@@ -551,6 +580,33 @@ export class Model {
   async putSelectedIn(options?: {copy?: boolean; toFolder?: Bookmarks.Folder}) {
     const from_items = Array.from(this.selection.selectedItems());
     const items = copyIf(options?.copy === true, from_items);
+
+    if (this.remote) {
+      if (options?.toFolder === undefined) {
+        const toParent = this.tabs.targetWindow.value;
+        if (!toParent) throw new Error(`No target window`);
+        await this.remote.command({
+          op: "move",
+          items: itemRefs(items),
+          toWindow: toParent.id,
+          toIndex: toParent.children.length,
+        });
+      } else {
+        await this.remote.command({
+          op: "stash",
+          items: itemRefs(items),
+          toFolder: options.toFolder.id,
+          allowDuplicates: options.copy === true,
+        });
+      }
+
+      if (!options?.copy) {
+        for (const i of from_items) {
+          if (isModelItem(i)) this.selection.info(i).isSelected = false;
+        }
+      }
+      return;
+    }
 
     let affected_items: StashItem[];
     if (options?.toFolder === undefined) {
@@ -593,6 +649,14 @@ export class Model {
    * the browser window(s) open. */
   async hideOrCloseStashedTabs(tabs: Tabs.Tab[]): Promise<void> {
     if (tabs.length === 0) return;
+
+    if (this.remote) {
+      await this.remote.command({
+        op: "hide-close",
+        tabs: tabs.map(t => t.id),
+      });
+      return;
+    }
 
     // Clear any highlights/selections on tabs we are stashing
     // Chromium rejects un-highlighting the active tab when it's the only
@@ -685,6 +749,11 @@ export class Model {
       /** Should tabs be opened in the background? */
       background?: boolean;
 
+      /** Delete the source items after restoring them (used by the
+       * "open and remove" actions).  "items" deletes the given items; "tree"
+       * deletes the folder with the given id (along with its children). */
+      deleteAfter?: {type: "items"} | {type: "tree"; folderId: string};
+
       /** Run this function after restoring tabs, but before closing the active
        * new tab (if any).  This hook exists in case Tab Stash is itself the
        * active new tab--in which case, this function never returns.
@@ -695,6 +764,12 @@ export class Model {
       ) => Promise<void>;
     },
   ): Promise<(Tabs.TabGroupExtent | Tabs.Tab)[]> {
+    // In a UI context, delegate the mutation to the background service worker
+    // so it survives this context being closed (e.g. the Chrome popup).
+    // The beforeClosing callback must run in the calling context.
+    if (this.remote && !options.beforeClosing)
+      return this._restoreTabsRemote(items, options);
+
     const tracking = await Tabs.RestoreTracking.start();
     try {
       return await this.restoreTrackedTabs(items, options, tracking);
@@ -724,7 +799,9 @@ export class Model {
         t => !t.hidden && t.flattenedPosition?.parent === toWindow,
       );
       if (t) {
-        return [await tracking.activate(t, this.tabs)];
+        const restored = [await tracking.activate(t, this.tabs)];
+        await this.finishRestore(items, restored, options);
+        return restored;
       }
     }
 
@@ -782,24 +859,92 @@ export class Model {
           restored_items[restored_items.length - 1] =
             await tracking.reconcileGroup(last_item, toWindow, this.tabs);
       }
+    }
 
-      if (options.beforeClosing) await options.beforeClosing(restored_items);
+    await this.finishRestore(items, restored_items, options);
 
+    if (!options.background) {
       // Finally, if we opened at least one tab, AND we were looking at
       // the new-tab page, close the new-tab page in the background.
       if (
         active_tab &&
         restored_items.length > 0 &&
-        isNewTabURL(active_tab.url ?? "") &&
+        this.browser_settings.isNewTabURL(active_tab.url ?? "") &&
         active_tab.status === "complete"
       ) {
         browser.tabs.remove([active_tab.id]).catch(console.log);
       }
     }
 
-    if (options.background && options.beforeClosing)
-      await options.beforeClosing(restored_items);
     return restored_items;
+  }
+
+  private async finishRestore(
+    items: StashItem[],
+    restored: (Tabs.TabGroupExtent | Tabs.Tab)[],
+    options: Parameters<Model["restoreTabs"]>[1],
+  ): Promise<void> {
+    if (options.deleteAfter) {
+      if (options.deleteAfter.type === "tree") {
+        const folder = this.bookmarks.folder(options.deleteAfter.folderId);
+        if (folder) await this.deleteBookmarkTree(folder);
+      } else {
+        await this.deleteItems(items.filter(isNode));
+      }
+    }
+    if (options.beforeClosing) await options.beforeClosing(restored);
+  }
+
+  /** Delegate a restore to the background service worker.  See restoreTabs(). */
+  private async _restoreTabsRemote(
+    items: StashItem[],
+    options: {
+      groupTitle?: string;
+      background?: boolean;
+      deleteAfter?: {type: "items"} | {type: "tree"; folderId: string};
+    },
+  ): Promise<(Tabs.TabGroupExtent | Tabs.Tab)[]> {
+    const toWindow = this.tabs.targetWindow.value;
+    if (toWindow === undefined) {
+      throw new Error(`No target window; not sure where to restore tabs`);
+    }
+
+    let cmd: ModelCommand;
+    if (options.deleteAfter) {
+      cmd = {
+        op: "restore-delete",
+        items: itemRefs(items),
+        windowId: toWindow.id,
+        groupTitle: options.groupTitle,
+        background: options.background,
+        delete: options.deleteAfter.type,
+        folderId:
+          options.deleteAfter.type === "tree"
+            ? options.deleteAfter.folderId
+            : undefined,
+      };
+    } else {
+      cmd = {
+        op: "restore",
+        items: itemRefs(items),
+        windowId: toWindow.id,
+        groupTitle: options.groupTitle,
+        background: options.background,
+      };
+    }
+
+    const res = await this.remote!.command(cmd);
+
+    // The background performed the mutation; this model will observe the
+    // results via browser events.  Return any tabs we can already see so
+    // callers that use the result keep working.
+    const restored: (Tabs.TabGroupExtent | Tabs.Tab)[] = [];
+    for (const ref of res.restored) {
+      if (ref.kind !== "tab") continue;
+      const t = this.tabs.tab(ref.id);
+      if (t) restored.push(t);
+    }
+    return restored;
   }
 
   /** Returns the "default" folder into which newly-stashed tabs should go,
@@ -829,6 +974,17 @@ export class Model {
     allowDuplicates?: boolean;
     task?: TaskMonitor;
   }): Promise<Bookmarks.Node[]> {
+    if (this.remote) {
+      await this.remote.command({
+        op: "stash",
+        items: itemRefs(options.items),
+        toFolder: options.toFolder.id,
+        toIndex: options.toIndex,
+        allowDuplicates: options.allowDuplicates,
+      });
+      return [];
+    }
+
     const to_folder = await this.bookmarks.loaded(options.toFolder);
     const items = options.items;
 
@@ -1042,7 +1198,7 @@ export class Model {
         createProperties: {windowId: options.toWindow.id},
       });
       await browser.tabGroups.update(gid, {
-        title: options.title ?? (this.searchText.value || "Untitled"),
+        title: options.title ?? (this.searchText.value || $t("untitled")),
       });
       const extent = await shortPoll(() => {
         // NOTE: We're more relaxed about the target index, because the index
@@ -1096,6 +1252,19 @@ export class Model {
     task?: TaskMonitor;
     restoreTracking?: Tabs.RestoreTracking;
   }): Promise<(Tabs.TabGroupExtent | Tabs.Tab)[]> {
+    if (this.remote) {
+      const parent = isTabGroupExtent(options.toParent)
+        ? {toGroup: options.toParent.group.id}
+        : {toWindow: options.toParent.id};
+      await this.remote.command({
+        op: "move",
+        items: itemRefs(options.items),
+        ...parent,
+        toIndex: options.toIndex,
+      });
+      return [];
+    }
+
     const items = options.items;
 
     if (options.task) options.task.max = items.length + 1;
@@ -1219,7 +1388,7 @@ export class Model {
 
       for (const g of subgroups) {
         ++to_index;
-        const subtitle = titleOf(g) ?? "Untitled";
+        const subtitle = titleOf(g) ?? $t("untitled");
         const t = (tm?: TaskMonitor) =>
           createTreeInWindow(
             g,
@@ -1249,8 +1418,13 @@ export class Model {
 
       const isSelected = this.selection.info(item).isSelected;
 
+      // Tabs.moveGroup() lands a group moved forward within the same window
+      // one index earlier than requested (it adjusts for Firefox's
+      // remove-then-insert behavior), so we have to account for that in the
+      // caller's index tracking. A backward move lands exactly at to_index, so
+      // it needs no adjustment.
       const adjust_index =
-        item.position?.parent === to_parent && to_index < item.position?.index
+        item.position?.parent === to_parent && to_index > item.position?.index
           ? -1
           : 0;
       const new_extent = await this.tabs.moveGroup(item, to_parent, to_index);
@@ -1337,6 +1511,11 @@ export class Model {
   /** Deletes the specified items (bookmark nodes or tabs), saving any deleted
    * bookmarks to the deleted-items model. */
   async deleteItems(items: Iterable<ModelItem>) {
+    if (this.remote) {
+      await this.remote.command({op: "delete", items: itemRefs(items)});
+      return;
+    }
+
     const now = new Date();
     const tabs: Tabs.Tab[] = [];
     const windows: Tabs.Window[] = [];
@@ -1373,6 +1552,11 @@ export class Model {
    * will cleanup the parent folder if the parent folder has a "default" name
    * and would be empty. */
   async deleteBookmarkTree(node: Bookmarks.Node, deleted_at?: Date) {
+    if (this.remote) {
+      await this.remote.command({op: "delete-tree", folder: node.id});
+      return;
+    }
+
     const toDelItem = async (
       item: Bookmarks.Node,
     ): Promise<DeletedItems.DeletedItem> => {
@@ -1409,11 +1593,16 @@ export class Model {
    * the last bookmark in its parent folder, AND the parent folder has a
    * "default" name, removes the parent folder as well. */
   async deleteBookmark(bm: Bookmarks.Bookmark, deleted_at?: Date) {
+    if (this.remote) {
+      await this.remote.command({op: "delete", items: [itemRef(bm)]});
+      return;
+    }
+
     const parent = bm.position?.parent;
 
     await this.deleted_items.add(
       {
-        title: bm.title ?? "<no title>",
+        title: bm.title ?? $t("noTitle"),
         url: bm.url ?? "about:blank",
         favIconUrl:
           this.favicons.get(urlToOpen(bm.url!))?.value?.favIconUrl || undefined,
@@ -1428,6 +1617,19 @@ export class Model {
     );
 
     await this.bookmarks.remove(bm);
+  }
+
+  /** Rename a bookmark or folder, delegating to the background when
+   * remoting. */
+  async renameBookmark(
+    node: Bookmarks.Bookmark | Bookmarks.Folder,
+    title: string,
+  ): Promise<void> {
+    if (this.remote) {
+      await this.remote.command({op: "rename", id: node.id, title});
+      return;
+    }
+    await this.bookmarks.rename(node, title);
   }
 
   /** Un-delete a deleted item, or part of a deleted item if `path' is
