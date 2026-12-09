@@ -1,5 +1,5 @@
 import {expect} from "chai";
-import {openDB} from "idb";
+import {deleteDB} from "idb";
 
 import * as events from "../../mock/events.js";
 import * as NS from "../../util/nanoservice/index.js";
@@ -10,16 +10,25 @@ import type * as P from "./proto.js";
 
 async function kvs_factory(): Promise<Service<string, string>> {
   NS.registry.reset_testonly();
-  const db = await openDB("test", 1, {
-    upgrade(db, oldVersion, newVersion, txn) {
-      db.createObjectStore("test");
-    },
-  });
-  return new Service(db, "test");
+  return Service.open("test", "test");
 }
 
 describe("datastore/kvs/service", function () {
   describe("implements KeyValueStore", () => tests(kvs_factory));
+
+  it("reopens the database after it is deleted between operations", async () => {
+    const svc = await kvs_factory();
+    await svc.set([{key: "old", value: "value"}]);
+    await events.next(svc.onSet);
+
+    await deleteDB("test");
+
+    await svc.set([{key: "new", value: "value"}]);
+    await events.next(svc.onSet);
+    expect(await svc.get(["old", "new"])).to.deep.equal([
+      {key: "new", value: "value"},
+    ]);
+  });
 
   describe("broadcasts object updates to clients", async () => {
     let client: MockPort;

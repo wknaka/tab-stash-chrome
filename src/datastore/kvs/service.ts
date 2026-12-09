@@ -1,4 +1,3 @@
-import type {IDBPDatabase} from "idb";
 import {openDB} from "idb";
 
 import type {Event} from "../../util/event.js";
@@ -14,7 +13,6 @@ export default class Service<K extends Proto.Key, V extends Proto.Value>
     KeyValueStore<K, V>,
     NanoService<Proto.ClientMsg<K, V>, Proto.ServiceMsg<K, V>>
 {
-  /* c8 ignore start -- opens a live IndexedDB, usable only in prod */
   static async open<K extends Proto.Key, V extends Proto.Value>(
     db_name: string,
     store_name: string,
@@ -29,34 +27,49 @@ export default class Service<K extends Proto.Key, V extends Proto.Value>
       }
     }
 
-    return new Service(
-      await openDB(db_name, 1, {
-        upgrade(db, oldVersion, newVersion, txn) {
-          db.createObjectStore(store_name);
-        },
-      }),
-      store_name,
-    );
+    const service = new Service<K, V>(db_name, store_name);
+    (await service._openDatabase()).close();
+    return service;
   }
-  /* c8 ignore stop */
 
   readonly name: string;
 
   readonly onSet: Event<(entries: Proto.MaybeEntry<K, V>[]) => void>;
   readonly onSyncLost: Event<() => void>;
 
-  private _db: IDBPDatabase;
   private _clients = new Set<Proto.ClientPort<K, V>>();
 
   /** We queue all write operations to the DB to avoid weirdnesses that seem to
    * happen with IndexedDB and concurrent transactions. */
   private _write_queue = new AsyncTaskQueue();
 
-  constructor(db: IDBPDatabase, store_name: string) {
+  private constructor(
+    private readonly db_name: string,
+    store_name: string,
+  ) {
     this.name = store_name;
     this.onSet = event("KVS.Service.onSet", this.name);
     this.onSyncLost = event("KVS.Service.onSyncLost", this.name);
-    this._db = db;
+  }
+
+  private _openDatabase() {
+    return openDB(this.db_name, 1, {
+      upgrade: db => {
+        db.createObjectStore(this.name);
+      },
+    });
+  }
+
+  private async _transaction<Mode extends "readonly" | "readwrite">(
+    mode: Mode,
+  ) {
+    const db = await this._openDatabase();
+    try {
+      return db.transaction(this.name, mode);
+    } finally {
+      // IndexedDB finishes active transactions before closing the connection.
+      db.close();
+    }
   }
 
   //
@@ -64,7 +77,7 @@ export default class Service<K extends Proto.Key, V extends Proto.Value>
   //
 
   async get(keys: K[]): Promise<Proto.Entry<K, V>[]> {
-    const txn = this._db.transaction(this.name);
+    const txn = await this._transaction("readonly");
     const res: Proto.Entry<K, V>[] = [];
     for (const key of keys) {
       const value = await txn.store.get(key);
@@ -80,7 +93,7 @@ export default class Service<K extends Proto.Key, V extends Proto.Value>
     const b =
       bound !== undefined ? IDBKeyRange.lowerBound(bound, true) : undefined;
 
-    const txn = this._db.transaction(this.name);
+    const txn = await this._transaction("readonly");
     let cursor = await txn.store.openCursor(b);
 
     const res: Proto.Entry<K, V>[] = [];
@@ -103,7 +116,7 @@ export default class Service<K extends Proto.Key, V extends Proto.Value>
     const b =
       bound !== undefined ? IDBKeyRange.upperBound(bound, true) : undefined;
 
-    const txn = this._db.transaction(this.name);
+    const txn = await this._transaction("readonly");
     let cursor = await txn.store.openCursor(b, "prev");
 
     const res: Proto.Entry<K, V>[] = [];
@@ -132,7 +145,7 @@ export default class Service<K extends Proto.Key, V extends Proto.Value>
       /* c8 ignore next -- it's silly to set() with 0 entries */
       if (entries.length === 0) return;
 
-      const txn = this._db.transaction(this.name, "readwrite");
+      const txn = await this._transaction("readwrite");
       for (const {key, value} of entries) {
         if (value !== undefined) await txn.store.put(value, key);
         else await txn.store.delete(key);
@@ -152,7 +165,7 @@ export default class Service<K extends Proto.Key, V extends Proto.Value>
       const deletes: {key: K}[] = [];
 
       await this._write_queue.run(async () => {
-        const txn = this._db.transaction(this.name, "readwrite");
+        const txn = await this._transaction("readwrite");
         let cursor = await txn.store.openCursor();
 
         while (cursor) {
